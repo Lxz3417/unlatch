@@ -83,6 +83,16 @@ static int read_trim(const char *path, char *buf, size_t sz) {
     return 0;
 }
 
+static int has_btn_extra(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    unsigned char bits[(KEY_MAX + 8) / 8] = {0};
+    int ok = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) >= 0 &&
+             (bits[BTN_EXTRA / 8] & (1 << (BTN_EXTRA % 8)));
+    close(fd);
+    return ok;
+}
+
 static int find_event_node_filtered(const char *usbdev, char *out, size_t sz) {
     DIR *d = opendir(SYS_INPUT);
     if (!d) return -1;
@@ -90,7 +100,7 @@ static int find_event_node_filtered(const char *usbdev, char *out, size_t sz) {
     int found = -1;
     while ((de = readdir(d))) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
-        char p[512], name[128], real[1024];
+        char p[512], name[128], real[1024], cand[300];
         snprintf(p, sizeof(p), SYS_INPUT "/%s/device/name", de->d_name);
         if (read_trim(p, name, sizeof(name)) != 0 || strcmp(name, g_devname) != 0) continue;
         if (usbdev) {
@@ -101,7 +111,9 @@ static int find_event_node_filtered(const char *usbdev, char *out, size_t sz) {
             snprintf(needle, sizeof(needle), "/%s/", usbdev);
             if (!strstr(real, needle)) continue;
         }
-        snprintf(out, sz, "/dev/input/%s", de->d_name);
+        snprintf(cand, sizeof(cand), "/dev/input/%s", de->d_name);
+        if (!has_btn_extra(cand)) continue;
+        snprintf(out, sz, "%s", cand);
         found = 0;
         break;
     }
@@ -196,18 +208,21 @@ static int reset_dongle(const char *dev) {
         usleep(20000);
     }
 
-    /* wait for the device to come back: sometimes automatic, sometimes needs reauthorize */
+    /* reauthorize right away, then wait for the node to come back */
+    int last_err = 0;
     for (int i = 0; i < 100; i++) { /* up to 10 seconds */
         if (find_event_node_filtered(dev, ev, sizeof(ev)) == 0) {
             rc = 0;
             break;
         }
-        if (i >= 5 && (i % 5) == 0) {
-            if (set_authorized(dev, "1") != 0) {
-                int e = errno;
-                if (e != ENOENT)
-                    fprintf(stderr, "reset: reauthorize failed: %s (will retry)\n", strerror(e));
+        if (set_authorized(dev, "1") != 0) {
+            int e = errno;
+            if (e != ENOENT && e != last_err) {
+                fprintf(stderr, "reset: reauthorize failed: %s (will retry)\n", strerror(e));
+                last_err = e;
             }
+        } else {
+            last_err = 0;
         }
         usleep(100000);
     }
@@ -302,12 +317,10 @@ int main(int argc, char **argv) {
                     }
                     pressed_since = 0;
                     int p = button_pressed(fd);
-                    if (p == 0) {
-                        /* release may have happened before we opened the node */
-                        if (suppress) suppress = 0;
-                    } else if (p == 1 && !suppress) {
+                    if (p == 1 && !suppress) {
                         pressed_since = now_ms();
                     }
+                    /* if suppress is set, leave it for the grace check */
                 }
             }
             if (fd < 0) {
@@ -325,11 +338,13 @@ int main(int argc, char **argv) {
         {
             long long t = now_ms();
             if (suppress) {
-                if (!warned) {
+                if (warned) {
+                    timeout = 2000; /* periodic check in case the release event never arrives */
+                } else if (t < grace_until) {
+                    timeout = (int)(grace_until - t);
+                } else {
                     long long due = grace_until + 3000;
                     timeout = due > t ? (int)(due - t) : 0;
-                } else {
-                    timeout = 2000; /* periodic check in case the release event never arrives */
                 }
             } else if (pressed_since) {
                 long long due = pressed_since + threshold;
@@ -350,19 +365,25 @@ int main(int argc, char **argv) {
             struct input_event evs[64];
             ssize_t n;
             int gone = 0;
-            while ((n = read(fd, evs, sizeof(evs))) > 0) {
-                size_t cnt = (size_t)n / sizeof(struct input_event);
-                for (size_t i = 0; i < cnt; i++) {
-                    if (evs[i].type == EV_KEY && evs[i].code == BTN_EXTRA) {
-                        if (evs[i].value == 1) {
-                            if (!suppress && !pressed_since) pressed_since = now_ms();
-                        } else if (evs[i].value == 0) {
-                            pressed_since = 0;
-                            suppress = 0;
-                            warned = 0;
+            for (;;) {
+                n = read(fd, evs, sizeof(evs));
+                if (n > 0) {
+                    size_t cnt = (size_t)n / sizeof(struct input_event);
+                    for (size_t i = 0; i < cnt; i++) {
+                        if (evs[i].type == EV_KEY && evs[i].code == BTN_EXTRA) {
+                            if (evs[i].value == 1) {
+                                if (!suppress && !pressed_since) pressed_since = now_ms();
+                            } else if (evs[i].value == 0) {
+                                pressed_since = 0;
+                                suppress = 0;
+                                warned = 0;
+                            }
                         }
                     }
+                    continue;
                 }
+                if (n < 0 && errno == EINTR) continue;
+                break;
             }
             if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) gone = 1;
             if (n == 0) gone = 1;
@@ -387,14 +408,15 @@ int main(int argc, char **argv) {
                     suppress = 0;
                     warned = 0;
                     fprintf(stderr, "button released - armed again\n");
-                } else if (p == 1 && !warned && t >= grace_until + 3000) {
+                } else if (!warned && t >= grace_until + 3000) {
                     warned = 1;
-                    fprintf(stderr,
-                            "button still reads pressed 3s after reset "
-                            "(firmware latched?) - flip the mouse off/on "
-                            "if focus is still stuck\n");
+                    if (p == 1)
+                        fprintf(stderr,
+                                "button still reads pressed 3s after reset "
+                                "(firmware latched?) - flip the mouse off/on "
+                                "if focus is still stuck\n");
                 }
-                /* p < 0: unreadable state, leave suppress as is */
+                /* p < 0: unreadable state, leave suppress set but avoid busy-looping */
             }
         }
 

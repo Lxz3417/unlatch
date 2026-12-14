@@ -6,6 +6,12 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 UNITDIR ?= /etc/systemd/system
 
+ifeq ($(MUSL),1)
+CC = musl-gcc
+override CFLAGS += -idirafter /usr/include
+override LDFLAGS += -static
+endif
+
 all: unlatch
 
 unlatch: unlatch.c
@@ -16,6 +22,7 @@ install: unlatch
 	install -m 644 unlatch.service $(DESTDIR)$(UNITDIR)/unlatch.service
 	-systemctl daemon-reload
 	-systemctl enable --now unlatch.service
+	-systemctl try-restart unlatch.service
 
 uninstall:
 	-systemctl disable --now unlatch.service

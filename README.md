@@ -65,14 +65,28 @@ Environment=UNLATCH_DEVNAME=YICHIP Wireless Device Mouse
 
 ## Footprint
 
-On Fedora 45 with systemd 262:
+Idle numbers on Fedora 45 with systemd 262:
 
-- about 133 KB PSS, ~350 KB charged to the service cgroup
-- 19 KB stripped binary, single thread, no dependencies besides libc
-- zero context switches while idle: `poll()` has no timeout unless a button is
-  pressed, and the timeout is set to the remaining threshold instead of a
-  periodic tick
-- one journal line per incident
+```
+build            binary    RSS      PSS      cgroup
+glibc (default)  19.6 KB   1.9 MB   138 KB   ~360 KB
+musl static      65 KB     96 KB    80 KB    ~252 KB
+```
+
+The musl build is statically linked, so it has no shared libc or ld.so.cache
+pages. It uses less memory but produces a bigger file. Build it with:
+
+```
+make MUSL=1
+sudo make install
+```
+
+`musl-gcc` is in the distro package of the same name. The default gcc build
+needs nothing beyond gcc and systemd.
+
+One thread, zero context switches while idle: `poll()` has no timeout unless a
+button is pressed, and the timeout is set to the remaining threshold instead of
+a periodic tick. One journal line per incident.
 
 ## Good to know
 
